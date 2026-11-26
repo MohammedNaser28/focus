@@ -1,0 +1,6 @@
+/focusd
+/focusctl
+/focusstub
+*.test
+/tmp/
+/dist/
