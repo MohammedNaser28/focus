@@ -1,0 +1,18 @@
+[Unit]
+Description=focusd - strict full-screen reminder daemon
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/focusd
+WorkingDirectory=%h/.local/share/focusd
+Restart=on-failure
+RestartSec=5s
+RestartPreventExitStatus=2
+KillMode=control-group
+TimeoutStopSec=10
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+
+[Install]
+WantedBy=graphical-session.target
