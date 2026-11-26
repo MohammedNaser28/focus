@@ -16,19 +16,19 @@ import (
 )
 
 type StateMsg struct {
-	V              int    `json:"v"`
-	Type           string `json:"type"`
-	InstanceID     string `json:"instance_id"`
-	TS             int64  `json:"ts"`
-	Mode           string `json:"mode"` // not_working | working
-	LostSeconds    int64  `json:"lost_seconds"`
-	WorkSeconds    int64  `json:"work_seconds"`
-	FajrSeconds    int64  `json:"fajr_remaining_seconds"`
-	Refusals       int    `json:"refusals"`
-	RefusalsLimit  int    `json:"refusals_limit"`
-	BreaksLeft     int    `json:"breaks_left"`
-	BreakMinutes   []int  `json:"break_minutes"`
-	Advice         string `json:"advice"`
+	V             int    `json:"v"`
+	Type          string `json:"type"`
+	InstanceID    string `json:"instance_id"`
+	TS            int64  `json:"ts"`
+	Mode          string `json:"mode"` // not_working | working
+	LostSeconds   int64  `json:"lost_seconds"`
+	WorkSeconds   int64  `json:"work_seconds"`
+	FajrSeconds   int64  `json:"fajr_remaining_seconds"`
+	Refusals      int    `json:"refusals"`
+	RefusalsLimit int    `json:"refusals_limit"`
+	BreaksLeft    int    `json:"breaks_left"`
+	BreakMinutes  []int  `json:"break_minutes"`
+	Advice        string `json:"advice"`
 }
 
 type DismissMsg struct {
@@ -38,12 +38,12 @@ type DismissMsg struct {
 }
 
 type AnswerMsg struct {
-	V           int    `json:"v"`
-	Type        string `json:"type"`
-	InstanceID  string `json:"instance_id"`
-	Screen      string `json:"screen"`
-	Action      string `json:"action"`
-	BreakMinutes int   `json:"break_minutes,omitempty"`
+	V            int    `json:"v"`
+	Type         string `json:"type"`
+	InstanceID   string `json:"instance_id"`
+	Screen       string `json:"screen"`
+	Action       string `json:"action"`
+	BreakMinutes int    `json:"break_minutes,omitempty"`
 }
 
 type EscapeMsg struct {
