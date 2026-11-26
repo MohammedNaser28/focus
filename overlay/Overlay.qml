@@ -10,6 +10,7 @@ PanelWindow {
     required property ShellScreen targetScreen
 
     screen: targetScreen
+    visible: shown
     anchors {
         top: true
         bottom: true
