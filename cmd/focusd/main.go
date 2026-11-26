@@ -9,16 +9,21 @@ import (
 	"log/slog"
 	"net"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
+	_ "time/tzdata"
 
+	"focusd/internal/child"
 	"focusd/internal/clock"
 	"focusd/internal/config"
 	"focusd/internal/engine"
+	"focusd/internal/logind"
+	"focusd/internal/prayer"
 	"focusd/internal/protocol"
 	"focusd/internal/store"
 )
@@ -36,6 +41,17 @@ type server struct {
 	conns         map[net.Conn]struct{}
 	bootID        string
 	currentAdvice string
+
+	overlaySup   *child.Supervisor
+	ringtoneCh   chan bool
+	ringtoneStop chan struct{}
+	ringtoneDone chan struct{}
+
+	lastWall     time.Time
+	lastMono     time.Time
+	lastGapStart time.Time
+	lastGapEnd   time.Time
+	logindCancel context.CancelFunc
 }
 
 func main() {
@@ -119,7 +135,11 @@ func run(configPath string, logger *slog.Logger) error {
 
 	clk := clock.Real{}
 	eng := engine.New(cfg, clk, engine.State{})
-	// Fajr calculator wired in milestone 4; fallback used for now.
+	if calc, err := prayer.Cairo(); err == nil {
+		eng.SetFajrCalculator(calc)
+	} else {
+		logger.Warn("prayer calculator unavailable, using fallback", "err", err)
+	}
 	srv := &server{cfg: cfg, clk: clk, st: st, eng: eng, log: logger, sockPath: sockPath, conns: map[net.Conn]struct{}{}, bootID: bootID}
 
 	ctx := context.Background()
@@ -136,6 +156,14 @@ func run(configPath string, logger *slog.Logger) error {
 		logger.Warn("chmod socket", "err", err)
 	}
 
+	srv.startOverlay(sockPath)
+	srv.startRingtoneLoop()
+	srv.startLogind()
+
+	now := clk.Now()
+	srv.lastWall = now.Round(0)
+	srv.lastMono = now
+
 	logger.Info("focusd started", "sock", sockPath, "boot_id", bootID, "mode", srv.eng.State().Mode)
 
 	sigCh := make(chan os.Signal, 2)
@@ -144,11 +172,17 @@ func run(configPath string, logger *slog.Logger) error {
 
 	go srv.acceptLoop(ln)
 
-	if err := srv.loop(sigCh); err != nil {
-		return err
+	err = srv.loop(sigCh)
+	// Shutdown order: ringtone.Stop() -> overlay.Stop() -> close socket.
+	srv.stopRingtoneLoop()
+	if srv.overlaySup != nil {
+		srv.overlaySup.Stop()
+	}
+	if srv.logindCancel != nil {
+		srv.logindCancel()
 	}
 	logger.Info("focusd stopped")
-	return nil
+	return err
 }
 
 func readBootID() (string, error) {
@@ -356,9 +390,9 @@ func (s *server) applyEffects(ctx context.Context, effs []engine.Effect) {
 			s.currentAdvice = ""
 			s.log.Info("overlay dismissed", "instance", e.InstanceID)
 		case engine.EffectStartRingtone:
-			// milestone 3
+			s.requestRingtone(true)
 		case engine.EffectStopRingtone:
-			// milestone 3
+			s.requestRingtone(false)
 		case engine.EffectStartSession:
 			if _, err := s.st.StartSession(ctx, e.Start); err != nil {
 				s.log.Error("start session", "err", err)
@@ -516,13 +550,14 @@ func (s *server) loop(sigCh <-chan os.Signal) error {
 		now := s.clk.Now()
 		next, ok := s.eng.NextDeadline(now)
 		s.mu.Unlock()
-		var wait time.Duration
-		if !ok {
-			wait = time.Hour
-		} else {
-			wait = next.Sub(s.clk.Now())
-			if wait < 0 {
-				wait = 0
+		wait := 30 * time.Second
+		if ok {
+			d := next.Sub(s.clk.Now())
+			if d < 0 {
+				d = 0
+			}
+			if d < wait {
+				wait = d
 			}
 		}
 		if !timer.Stop() {
@@ -540,9 +575,213 @@ func (s *server) loop(sigCh <-chan os.Signal) error {
 		case <-timer.C:
 			s.mu.Lock()
 			now := s.clk.Now()
+			s.checkGap(now)
 			effs := s.eng.OnDeadline(now)
 			s.applyEffects(ctx, effs)
 			s.mu.Unlock()
 		}
 	}
+}
+
+func (s *server) startOverlay(sockPath string) {
+	cmdLine := strings.TrimSpace(s.cfg.Overlay.Command)
+	if cmdLine == "" {
+		s.log.Info("overlay disabled")
+		return
+	}
+	parts := strings.Fields(cmdLine)
+	if len(parts) == 0 {
+		s.log.Warn("overlay command empty")
+		return
+	}
+	env := os.Environ()
+	env = append(env, "FOCUSD_SOCK="+sockPath)
+	sup := child.New(child.Policy{
+		Name:        "overlay",
+		BackoffMin:  1 * time.Second,
+		BackoffMax:  60 * time.Second,
+		ResetAfter:  30 * time.Second,
+		PreKill:     []string{"qs", "kill", "-p", "overlay"},
+		Restart:     true,
+		StopSignal:  syscall.SIGTERM,
+		StopTimeout: 3 * time.Second,
+	}, child.ExecRunner{}, s.log)
+	s.overlaySup = sup
+	sup.Start(parts[0], parts[1:], env, "")
+}
+
+func (s *server) startRingtoneLoop() {
+	s.ringtoneCh = make(chan bool, 1)
+	s.ringtoneStop = make(chan struct{})
+	s.ringtoneDone = make(chan struct{})
+	go s.ringtoneLoop()
+}
+
+func (s *server) stopRingtoneLoop() {
+	if s.ringtoneStop == nil {
+		return
+	}
+	close(s.ringtoneStop)
+	if s.ringtoneDone != nil {
+		<-s.ringtoneDone
+	}
+}
+
+func (s *server) ringtoneLoop() {
+	defer close(s.ringtoneDone)
+	var sup *child.Supervisor
+	playing := false
+	stopSup := func() {
+		if sup != nil {
+			sup.Stop()
+			sup = nil
+		}
+	}
+	defer stopSup()
+	for {
+		select {
+		case <-s.ringtoneStop:
+			return
+		case want := <-s.ringtoneCh:
+			if want == playing {
+				continue
+			}
+			if want {
+				if !s.cfg.Ringtone.Enabled {
+					playing = false
+					continue
+				}
+				cmdLine := strings.TrimSpace(s.cfg.Ringtone.Command)
+				if cmdLine == "" {
+					cmdLine = "pw-play --volume=0.7 assets/ringtone.wav"
+				}
+				parts := strings.Fields(cmdLine)
+				if len(parts) == 0 {
+					s.log.Warn("ringtone command empty")
+					continue
+				}
+				if _, err := execLookPath(parts[0]); err != nil {
+					s.log.Warn("ringtone binary missing", "cmd", parts[0], "err", err)
+					continue
+				}
+				sup = child.New(child.Policy{
+					Name:        "ringtone",
+					BackoffMin:  150 * time.Millisecond,
+					BackoffMax:  5 * time.Second,
+					ResetAfter:  400 * time.Millisecond,
+					Restart:     true,
+					StopSignal:  syscall.SIGTERM,
+					StopTimeout: 3 * time.Second,
+				}, child.ExecRunner{}, s.log)
+				sup.Start(parts[0], parts[1:], os.Environ(), "")
+				playing = true
+			} else {
+				stopSup()
+				playing = false
+			}
+		}
+	}
+}
+
+func execLookPath(name string) (string, error) {
+	return exec.LookPath(name)
+}
+
+func (s *server) requestRingtone(play bool) {
+	if s.ringtoneCh == nil {
+		return
+	}
+	// latest-wins: drain stale value, then send
+	select {
+	case s.ringtoneCh <- play:
+		return
+	default:
+	}
+	select {
+	case <-s.ringtoneCh:
+	default:
+	}
+	select {
+	case s.ringtoneCh <- play:
+	default:
+	}
+}
+
+func (s *server) startLogind() {
+	if !s.cfg.Logind.Enabled {
+		return
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	s.logindCancel = cancel
+	w := logind.New(s.log, logind.Events{
+		Suspend: func() { s.handleSuspend(s.clk.Now()) },
+		Resume:  func() { s.handleResume(s.clk.Now()) },
+	})
+	go w.Run(ctx)
+}
+
+func (s *server) handleSuspend(now time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.log.Info("suspend detected", "ts", now)
+	effs := s.eng.OnSuspend(now)
+	s.applyEffects(context.Background(), effs)
+	_ = s.persistDay(context.Background())
+}
+
+func (s *server) handleResume(now time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	slept := now.Sub(s.lastMono)
+	if slept < 0 {
+		slept = 0
+	}
+	s.log.Info("resume detected", "ts", now, "slept", slept)
+	effs := s.eng.OnResume(now, slept)
+	s.applyEffects(context.Background(), effs)
+	_ = s.persistDay(context.Background())
+	s.lastGapStart = now.Add(-slept)
+	s.lastGapEnd = now
+	s.lastWall = now.Round(0)
+	s.lastMono = now
+}
+
+func (s *server) checkGap(now time.Time) {
+	wall := now.Round(0)
+	mono := now
+	wallDelta := wall.Sub(s.lastWall)
+	monoDelta := mono.Sub(s.lastMono)
+	gap := wallDelta - monoDelta
+	s.lastWall = wall
+	s.lastMono = mono
+	if gap < 60*time.Second {
+		return
+	}
+	gapStart := mono.Add(-gap)
+	gapEnd := mono
+	// dedupe by interval overlap with 1s jitter
+	jitter := time.Second
+	if !s.lastGapEnd.IsZero() {
+		overlapStart := gapStart
+		if s.lastGapStart.After(overlapStart) {
+			overlapStart = s.lastGapStart
+		}
+		overlapEnd := gapEnd
+		if s.lastGapEnd.Before(overlapEnd) {
+			overlapEnd = s.lastGapEnd
+		}
+		if overlapEnd.Add(jitter).After(overlapStart) {
+			// overlaps
+			return
+		}
+	}
+	s.lastGapStart = gapStart
+	s.lastGapEnd = gapEnd
+	s.log.Warn("wall-clock gap detected", "gap", gap)
+	// treat as suspend/resume: suspend at gapStart, resume at gapEnd
+	effs := s.eng.OnSuspend(gapStart)
+	s.applyEffects(context.Background(), effs)
+	effs = s.eng.OnResume(gapEnd, gap)
+	s.applyEffects(context.Background(), effs)
+	_ = s.persistDay(context.Background())
 }
