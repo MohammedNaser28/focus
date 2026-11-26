@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -195,6 +196,35 @@ func readBootID() (string, error) {
 	return strings.TrimSpace(string(b)), nil
 }
 
+func (s *server) loginTime(now time.Time) time.Time {
+	// Prefer user login time; fallback to boot time.
+	uid := os.Getuid()
+	out, err := exec.Command("loginctl", "show-user", fmt.Sprintf("%d", uid), "-p", "Timestamp", "--value").Output()
+	if err == nil {
+		v := strings.TrimSpace(string(out))
+		if usec, err := strconv.ParseInt(v, 10, 64); err == nil && usec > 0 {
+			t := time.Unix(usec/1_000_000, (usec%1_000_000)*1000)
+			if !t.After(now) {
+				return t
+			}
+		}
+	}
+	if b, err := os.ReadFile("/proc/stat"); err == nil {
+		for _, line := range strings.Split(string(b), "\n") {
+			if strings.HasPrefix(line, "btime ") {
+				secStr := strings.TrimSpace(strings.TrimPrefix(line, "btime "))
+				if sec, err := strconv.ParseInt(secStr, 10, 64); err == nil && sec > 0 {
+					t := time.Unix(sec, 0)
+					if !t.After(now) {
+						return t
+					}
+				}
+			}
+		}
+	}
+	return now
+}
+
 func (s *server) recover(ctx context.Context) error {
 	now := s.clk.Now()
 	day, ok, err := s.st.GetDay(ctx, s.bootID)
@@ -214,11 +244,18 @@ func (s *server) recover(ctx context.Context) error {
 	}
 
 	if !ok {
-		s.eng.InitFresh(now, s.bootID)
+		anchor := s.loginTime(now)
+		s.eng.InitFresh(anchor, s.bootID)
+		// if anchor is in the past, advance schedule to now
+		st := s.eng.State()
+		if st.NextOverlayAt.Before(now) {
+			st.NextOverlayAt = now.Add(s.cfg.Interval())
+			s.eng.Restore(st)
+		}
 		if err := s.persistDay(ctx); err != nil {
 			return err
 		}
-		_ = s.st.InsertEvent(ctx, now, "init", map[string]any{"boot_id": s.bootID})
+		_ = s.st.InsertEvent(ctx, now, "init", map[string]any{"boot_id": s.bootID, "anchor_ts": anchor.Unix()})
 		return nil
 	}
 
