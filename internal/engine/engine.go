@@ -108,8 +108,9 @@ type State struct {
 	OverlayInstance string
 	OverlayShownAt  time.Time
 
-	LastSeenTS  time.Time
-	EscapeCount int
+	LastSeenTS   time.Time
+	EscapeCount  int
+	SuspendedNow bool
 }
 
 type Status struct {
@@ -158,6 +159,7 @@ func (e *Engine) Status(now time.Time) Status {
 		BreaksPerDay:  e.cfg.BreaksPerDay,
 		EscapeCount:   e.st.EscapeCount,
 		OverlayActive: e.st.OverlayActive,
+		Asleep:        e.st.SuspendedNow,
 	}
 }
 
@@ -537,6 +539,10 @@ func (e *Engine) HandleEscape(now time.Time, instanceID string) []Effect {
 }
 
 func (e *Engine) OnSuspend(now time.Time) []Effect {
+	if e.st.SuspendedNow {
+		return nil
+	}
+	e.st.SuspendedNow = true
 	var out []Effect
 	out = append(out, EffectLogEvent{TS: now, Type: "suspend", Payload: map[string]any{"mode": string(e.st.Mode)}})
 	if e.st.Mode == ModeWorking && e.st.WorkSessionStart != nil {
@@ -555,6 +561,10 @@ func (e *Engine) OnSuspend(now time.Time) []Effect {
 }
 
 func (e *Engine) OnResume(now time.Time, slept time.Duration) []Effect {
+	if !e.st.SuspendedNow {
+		return nil
+	}
+	e.st.SuspendedNow = false
 	var out []Effect
 	if slept < 0 {
 		slept = 0

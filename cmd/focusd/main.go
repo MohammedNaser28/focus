@@ -26,6 +26,8 @@ import (
 	"focusd/internal/prayer"
 	"focusd/internal/protocol"
 	"focusd/internal/store"
+
+	"github.com/godbus/dbus/v5"
 )
 
 type server struct {
@@ -516,6 +518,7 @@ func (s *server) handleCtl(c net.Conn, line []byte) {
 			Refusals:         st.Refusals, RefusalsLimit: st.RefusalsLimit,
 			BreaksLeft: st.BreaksLeft, BreaksPerDay: st.BreaksPerDay,
 			EscapeCount: st.EscapeCount, OverlayActive: st.OverlayActive,
+			Asleep: st.Asleep,
 		}
 		s.writeJSON(c, resp)
 	case "start":
@@ -596,12 +599,19 @@ func (s *server) startOverlay(sockPath string) {
 	}
 	env := os.Environ()
 	env = append(env, "FOCUSD_SOCK="+sockPath)
+	preKill := []string{"qs", "kill", "-p", "overlay"}
+	for i, p := range parts {
+		if p == "-p" && i+1 < len(parts) {
+			preKill = []string{"qs", "kill", "-p", parts[i+1]}
+			break
+		}
+	}
 	sup := child.New(child.Policy{
 		Name:        "overlay",
 		BackoffMin:  1 * time.Second,
 		BackoffMax:  60 * time.Second,
 		ResetAfter:  30 * time.Second,
-		PreKill:     []string{"qs", "kill", "-p", "overlay"},
+		PreKill:     preKill,
 		Restart:     true,
 		StopSignal:  syscall.SIGTERM,
 		StopTimeout: 3 * time.Second,
@@ -713,10 +723,18 @@ func (s *server) startLogind() {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	s.logindCancel = cancel
-	w := logind.New(s.log, logind.Events{
+	ev := logind.Events{
 		Suspend: func() { s.handleSuspend(s.clk.Now()) },
 		Resume:  func() { s.handleResume(s.clk.Now()) },
-	})
+	}
+	var w *logind.Watcher
+	if addr := os.Getenv("FOCUSD_DBUS_ADDRESS"); addr != "" {
+		w = logind.NewWithConnect(s.log, ev, func(ctx context.Context) (*dbus.Conn, error) {
+			return dbus.Connect(addr, dbus.WithContext(ctx))
+		})
+	} else {
+		w = logind.New(s.log, ev)
+	}
 	go w.Run(ctx)
 }
 

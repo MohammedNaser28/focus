@@ -18,8 +18,9 @@ type Events struct {
 }
 
 type Watcher struct {
-	log    *slog.Logger
-	events Events
+	log     *slog.Logger
+	events  Events
+	connect func(context.Context) (*dbus.Conn, error)
 
 	mu      sync.Mutex
 	conn    *dbus.Conn
@@ -30,7 +31,17 @@ func New(log *slog.Logger, ev Events) *Watcher {
 	if log == nil {
 		log = slog.Default()
 	}
-	return &Watcher{log: log, events: ev}
+	return &Watcher{log: log, events: ev, connect: func(ctx context.Context) (*dbus.Conn, error) {
+		return dbus.ConnectSystemBus(dbus.WithContext(ctx))
+	}}
+}
+
+func NewWithConnect(log *slog.Logger, ev Events, connect func(context.Context) (*dbus.Conn, error)) *Watcher {
+	w := New(log, ev)
+	if connect != nil {
+		w.connect = connect
+	}
+	return w
 }
 
 func (w *Watcher) Run(ctx context.Context) {
@@ -57,9 +68,9 @@ func (w *Watcher) Run(ctx context.Context) {
 }
 
 func (w *Watcher) runOnce(ctx context.Context) error {
-	conn, err := dbus.ConnectSystemBus(dbus.WithContext(ctx))
+	conn, err := w.connect(ctx)
 	if err != nil {
-		return fmt.Errorf("connect system bus: %w", err)
+		return fmt.Errorf("connect bus: %w", err)
 	}
 	defer conn.Close()
 	w.mu.Lock()
@@ -147,6 +158,7 @@ func (w *Watcher) takeInhibit(ctx context.Context) error {
 	}
 	// dup fd so we own it
 	nfd, err := syscall.Dup(int(fd))
+	_ = syscall.Close(int(fd))
 	if err != nil {
 		return err
 	}

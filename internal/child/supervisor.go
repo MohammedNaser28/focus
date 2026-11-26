@@ -5,6 +5,9 @@ import (
 	"log/slog"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -174,6 +177,54 @@ func (s *Supervisor) preKill() {
 	args := s.policy.PreKill[1:]
 	cmd := exec.Command(name, args...)
 	_ = cmd.Run()
+	// wait for targeted qs -p processes to exit
+	target := ""
+	for i, a := range args {
+		if a == "-p" && i+1 < len(args) {
+			target = args[i+1]
+			break
+		}
+	}
+	if target == "" {
+		return
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if !hasQsPath(target) {
+			return
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+func hasQsPath(path string) bool {
+	ents, err := os.ReadDir("/proc")
+	if err != nil {
+		return false
+	}
+	for _, e := range ents {
+		if _, err := strconv.Atoi(e.Name()); err != nil {
+			continue
+		}
+		cmdline, err := os.ReadFile(filepath.Join("/proc", e.Name(), "cmdline"))
+		if err != nil {
+			continue
+		}
+		args := strings.Split(string(cmdline), "\x00")
+		hasQs, hasPath := false, false
+		for i, a := range args {
+			if strings.Contains(a, "qs") {
+				hasQs = true
+			}
+			if a == "-p" && i+1 < len(args) && args[i+1] == path {
+				hasPath = true
+			}
+		}
+		if hasQs && hasPath {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Supervisor) Stop() {

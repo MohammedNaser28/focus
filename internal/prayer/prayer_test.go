@@ -2,6 +2,7 @@ package prayer
 
 import (
 	"bufio"
+	"math"
 	"os"
 	"path/filepath"
 	"testing"
@@ -113,4 +114,128 @@ func fmtSscanf2(line string, a, b *string) (int, error) {
 		}
 	}
 	return 0, os.ErrInvalid
+}
+
+func prayTimesFajr(day time.Time, lat, lon, angle float64, loc *time.Location) time.Time {
+	// PrayTimes-style calculation (independent reference).
+	// Based on PrayTimes.org standard method: http://praytimes.org/calculation
+	y, m, d := day.In(loc).Date()
+	_ = m
+	// Julian date
+	jd := float64(int(365.25*float64(y+4716))) + float64(int(30.6001*float64(int(monthNum(m))+1))) + float64(d) - 1524.5
+	if monthNum(m) > 2 {
+		// adjust
+	}
+	// simpler: use civil JD
+	jd = julianDay2(y, int(m), d)
+	D := jd - 2451545.0
+	g := deg2rad(fmod(357.529+0.98560028*D, 360))
+	q := fmod(280.459+0.98564736*D, 360)
+	L := fmod(q+1.915*sin(g)+0.020*sin(2*g), 360)
+	e := deg2rad(23.439 - 0.00000036*D)
+	RA := rad2deg(atan2(cos(e)*sin(deg2rad(L)), cos(deg2rad(L)))) / 15.0
+	EqT := q/15.0 - fixHour(RA)
+	// timezone offset hours
+	_, off := time.Date(y, m, d, 12, 0, 0, 0, loc).Zone()
+	tz := float64(off) / 3600.0
+	Dhuhr := 12.0 + tz - lon/15.0 - EqT
+	fajr := Dhuhr - tAngle(lat, solarDec(D), angle)
+	hh := int(fajr)
+	mm := int((fajr - float64(hh)) * 60)
+	ss := int(((fajr-float64(hh))*60 - float64(mm)) * 60)
+	return time.Date(y, m, d, hh, mm, ss, 0, loc)
+}
+
+func monthNum(m time.Month) int { return int(m) }
+func julianDay2(year, month, day int) float64 {
+	if month <= 2 {
+		year--
+		month += 12
+	}
+	A := mathFloor(float64(year) / 100)
+	B := 2 - A + mathFloor(A/4)
+	return mathFloor(365.25*float64(year+4716)) + mathFloor(30.6001*float64(month+1)) + float64(day) + B - 1524.5
+}
+func deg2rad(d float64) float64  { return d * 3.141592653589793 / 180.0 }
+func rad2deg(r float64) float64  { return r * 180.0 / 3.141592653589793 }
+func sin(x float64) float64      { return mathSin(x) }
+func cos(x float64) float64      { return mathCos(x) }
+func atan2(y, x float64) float64 { return mathAtan2(y, x) }
+func mathFloor(x float64) float64 {
+	return float64(int(x) - func() int {
+		if x < 0 && x != float64(int(x)) {
+			return 1
+		}
+		return 0
+	}())
+}
+func mathSin(x float64) float64      { return math.Sin(x) }
+func mathCos(x float64) float64      { return math.Cos(x) }
+func mathAtan2(y, x float64) float64 { return math.Atan2(y, x) }
+func fmod(a, b float64) float64 {
+	r := math.Mod(a, b)
+	if r < 0 {
+		r += b
+	}
+	return r
+}
+func fixHour(a float64) float64 {
+	a = fmod(a, 24)
+	if a < 0 {
+		a += 24
+	}
+	return a
+}
+func solarDec(D float64) float64 {
+	g := deg2rad(fmod(357.529+0.98560028*D, 360))
+	q := fmod(280.459+0.98564736*D, 360)
+	L := fmod(q+1.915*sin(g)+0.020*sin(2*g), 360)
+	e := deg2rad(23.439 - 0.00000036*D)
+	return rad2deg(math.Asin(math.Sin(e) * math.Sin(deg2rad(L))))
+}
+func tAngle(lat, dec, angle float64) float64 {
+	latR := deg2rad(lat)
+	decR := deg2rad(dec)
+	term := (-math.Sin(deg2rad(angle)) - math.Sin(latR)*math.Sin(decR)) / (math.Cos(latR) * math.Cos(decR))
+	if term > 1 {
+		term = 1
+	}
+	if term < -1 {
+		term = -1
+	}
+	return rad2deg(math.Acos(term)) / 15.0
+}
+
+func TestFajrAgainstPrayTimes(t *testing.T) {
+	c, err := Cairo()
+	if err != nil {
+		t.Fatal(err)
+	}
+	maxDiff := time.Duration(0)
+	var maxDay time.Time
+	var maxA, maxB time.Time
+	start := time.Date(2026, 1, 1, 12, 0, 0, 0, c.Loc)
+	for i := 0; i < 365; i++ {
+		day := start.AddDate(0, 0, i)
+		now := time.Date(day.Year(), day.Month(), day.Day(), 0, 0, 0, 0, c.Loc)
+		a := c.NextFajr(now)
+		b := prayTimesFajr(now, CairoLat, CairoLon, FajrAngle, c.Loc)
+		// normalize b to same day
+		by, bm, bd := a.Date()
+		b = time.Date(by, bm, bd, b.Hour(), b.Minute(), b.Second(), 0, c.Loc)
+		diff := a.Sub(b)
+		if diff < 0 {
+			diff = -diff
+		}
+		if diff > maxDiff {
+			maxDiff = diff
+			maxDay = now
+			maxA = a
+			maxB = b
+		}
+	}
+	t.Logf("max disagreement NOAA vs PrayTimes: %v on %s (NOAA=%s PrayTimes=%s)", maxDiff, maxDay.Format("2006-01-02"), maxA.Format("15:04:05"), maxB.Format("15:04:05"))
+	if maxDiff > 10*time.Minute {
+		t.Fatalf("disagreement too large: %v", maxDiff)
+	}
 }

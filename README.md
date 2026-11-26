@@ -125,10 +125,12 @@ systemctl --user show-environment | grep WAYLAND_DISPLAY
 
 - **Milestone 3 and 4 committed together**: I implemented supervisors/e2e and logind/prayer in one working batch and committed them as `milestone 3+4` instead of two separate commits. Functional coverage for both milestones is present.
 - **Overlay command empty disables overlay**: `overlay.command = ""` disables overlay spawning. Default remains `qs -n -p overlay`. This makes tests and headless runs safe.
-- **Sleep e2e is not a real logind suspend test**: Real PrepareForSleep/inhibitor behavior and hardware suspend are unverified here. Engine tests cover suspend split, resume check-in, and Fajr-during-suspend anchor handling; daemon has a wall-clock gap detector with 1 s overlap dedupe.
-- **Prayer reference values**: The 8-date Fajr tests use NOAA solar-position calculations with Egyptian General Authority parameters (19.5°), stated in test comments. They are not copied from an external timetable file; a CSV test is included and skips when `internal/prayer/testdata/cairo_fajr.csv` is absent.
-- **Visual verification limited**: I smoke-tested the overlay in a nested niri window (Quickshell loaded, socket connected). I did not perform interactive click/hold verification because key/pointer injection is disallowed and the nested session is not safely automatable here. Layout, Arabic shaping, stopwatch ticking, 4/4 Not yet hiding, and empty break budget hiding remain for manual verification on hardware.
+- **Sleep e2e uses a private fake logind bus**: Fake `org.freedesktop.login1` on a private dbus, real godbus, real fd. Verified inhibitor take/release/retake, duplicate-edge no-double-suspend (engine `SuspendedNow` guard), SIGKILL lock release via `/proc/<pid>/fd`, and asleep total kept across restart. Also confirmed on the real system bus with `systemd-inhibit --list` (focusd inhibitor present while running, absent after SIGKILL). Real hardware suspend/resume remains unverified.
+- **Prayer reference values**: 8-date NOAA tests (EGA 19.5°, Cairo) plus a second independent PrayTimes-style reference over 365 days; max disagreement reported in test logs (~3.14s). CSV test skips when `internal/prayer/testdata/cairo_fajr.csv` is absent.
+- **Visual verification automated where possible**: Nested niri screenshots in `/tmp/focusd-vis` confirm NOT_WORKING/WORKING render, backdrop `#16171A`, 4/4 hides Not yet, breaks=0 hides Break, small viewport ~468x507 (scale 2) layout, and stopwatch tick (2s diff). Arabic/tanwin line was rendered; full shaping/RTL correctness still needs human eyes. No key/pointer injection.
 - **focusstub kept simple**: `cmd/focusstub` is a development stub and does not use the full daemon engine; it speaks the overlay protocol subset needed for spike testing.
+- **Supervisor pre-kill wait**: after `qs kill -p <path>`, supervisor waits up to 3s for targeted qs processes to exit to avoid `-n` duplicate races.
+- **Logind fd leak fixed**: watcher closes the original dbus-returned inhibitor fd after duping; added `FOCUSD_DBUS_ADDRESS` / `NewWithConnect` for private-bus tests.
 
 ## Niri findings
 

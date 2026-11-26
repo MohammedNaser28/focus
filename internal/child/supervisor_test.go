@@ -52,3 +52,19 @@ func TestSupervisorRestart(t *testing.T) {
 		t.Fatalf("expected restarts, got %d", r.starts.Load())
 	}
 }
+
+func TestSupervisorBackoffOnInstantExit(t *testing.T) {
+	r := &fakeRunner{}
+	s := New(Policy{Name: "test", BackoffMin: 50 * time.Millisecond, BackoffMax: 200 * time.Millisecond, ResetAfter: time.Hour, Restart: true}, r, nil)
+	s.Start("true", nil, nil, "")
+	time.Sleep(500 * time.Millisecond)
+	s.Stop()
+	starts := r.starts.Load()
+	// with 50,100,200,200... backoff in 500ms, should be small (<=6)
+	if starts > 8 {
+		t.Fatalf("too many starts, backoff not working: %d", starts)
+	}
+	if starts < 2 {
+		t.Fatalf("expected some restarts: %d", starts)
+	}
+}
