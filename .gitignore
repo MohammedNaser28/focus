@@ -1,6 +1,45 @@
+# Compiled binaries
+/bin/
 /focusd
 /focusctl
 /focusstub
+*.exe
+*.dll
+*.so
+*.dylib
+
+# Go test, coverage, and profile artifacts
 *.test
+*.out
+coverage.*
+*.prof
+
+# Runtime and local state files
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+*.sock
+*.lock
+*.log
+
+# Build and scratch directories
 /tmp/
 /dist/
+/build/
+
+# Local environment and config overrides
+.env
+.env.*
+*.local.toml
+
+# Editor, IDE, and OS files
+.DS_Store
+Thumbs.db
+*~
+*.swp
+*.swo
+.vscode/
+.idea/
+.zed/

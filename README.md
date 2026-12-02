@@ -2,9 +2,40 @@
 
 Strict, full-screen reminder daemon for Linux (niri / Wayland). It shows a full-screen overlay on every monitor at fixed intervals and asks you to answer: work, or admit you're not. It knows only what you tell it.
 
+## Screenshots
+
+| Not working (`2/4` refusals) | Working check-in | Refusal limit reached (`4/4`) |
+| :---: | :---: | :---: |
+| ![Not working overlay](docs/screenshots/not-working.png) | ![Working check-in overlay](docs/screenshots/working.png) | ![Refusal limit overlay](docs/screenshots/refusal-limit.png) |
+| Shows lost time, time to Fajr, remaining `Not yet` refusals, and an Arabic advice line. | Periodic check-in displaying work time in the current session. | Once `Not yet` reaches the daily limit, the refusal button disappears. |
+
+## Install
+
+### Prerequisites
+
+- **Build**: Go 1.24+
+- **Runtime**: Wayland compositor with `wlr-layer-shell` (tested on [niri](https://github.com/YaLTeR/niri)), [Quickshell](https://quickshell.outfoxxed.me/) (`qs`), and PipeWire (`pw-play`, optional for ringtone)
+
+### Quick install
+
+```sh
+./install.sh
+```
+
+This builds `focusd` and `focusctl`, installs binaries to `~/.local/bin`, copies the overlay QML files, ringtone, and `advice.txt` to `~/.local/share/focusd`, writes a default `~/.config/focusd/config.toml` if none exists, installs `contrib/focusd.service` to `~/.config/systemd/user/`, and enables/starts the user service.
+
+Useful flags:
+
+```sh
+./install.sh --dry-run       # preview actions without making changes
+./install.sh --no-systemd    # install files only (skip systemctl)
+./install.sh --uninstall     # stop service and remove binaries/assets (preserves config, DB, advice.txt)
+```
+
 ## Layout
 
 ```
+install.sh             build & install script (supports --dry-run, --no-systemd, --uninstall)
 overlay/               Quickshell overlay (shell.qml, Overlay.qml, Theme.js)
 cmd/focusd/            daemon
 cmd/focusctl/          CLI
@@ -19,7 +50,7 @@ internal/logind/       logind PrepareForSleep watcher (godbus)
 internal/prayer/       Cairo Fajr calculation (Egyptian General Authority)
 assets/ringtone.wav    gentle 784 Hz chime (1.32 s, 48 kHz mono)
 contrib/focusd.service systemd user unit
-contrib/install.sh     prints install commands (executes nothing)
+docs/screenshots/      overlay screenshots
 advice.txt             Arabic advice lines (one shown per overlay)
 ```
 
@@ -113,13 +144,13 @@ E2E harnesses in `internal/e2e`: protocol (first-answer-wins, dismiss), crash re
 
 ## Systemd
 
-`contrib/focusd.service` is provided but not installed/enabled by this repo. It does not set `WAYLAND_DISPLAY`; check the user manager environment with:
+`contrib/focusd.service` is installed to `~/.config/systemd/user/focusd.service` by `./install.sh` (skip with `./install.sh --no-systemd`). It does not hardcode `WAYLAND_DISPLAY`; check the user manager environment with:
 
 ```sh
 systemctl --user show-environment | grep WAYLAND_DISPLAY
 ```
 
-`contrib/install.sh` only prints commands. It executes nothing.
+If `WAYLAND_DISPLAY` is missing, import it from your compositor session (`systemctl --user import-environment WAYLAND_DISPLAY`).
 
 ## Deviations
 
