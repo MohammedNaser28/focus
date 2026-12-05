@@ -27,6 +27,7 @@ import (
 	"focusd/internal/prayer"
 	"focusd/internal/protocol"
 	"focusd/internal/store"
+	"focusd/internal/todoist"
 
 	"github.com/godbus/dbus/v5"
 )
@@ -55,6 +56,15 @@ type server struct {
 	lastGapStart time.Time
 	lastGapEnd   time.Time
 	logindCancel context.CancelFunc
+
+	todo           *todoist.Client
+	activeTask     *protocol.Task
+	taskCandidates []protocol.Task // nav targets for picker (one per top-level task)
+	taskAll        []protocol.Task // full task list
+	taskNav        []todoist.NavTarget
+	taskPickIndex  int
+	taskSyncError  string
+	taskPickMode   bool
 }
 
 func main() {
@@ -144,6 +154,14 @@ func run(configPath string, logger *slog.Logger) error {
 		logger.Warn("prayer calculator unavailable, using fallback", "err", err)
 	}
 	srv := &server{cfg: cfg, clk: clk, st: st, eng: eng, log: logger, sockPath: sockPath, conns: map[net.Conn]struct{}{}, bootID: bootID}
+	srv.initTodoist()
+	srv.loadActiveTask(context.Background())
+	if srv.todoistEnabled() {
+		srv.syncTasks(context.Background())
+	}
+	if srv.cfg.Todoist.Enabled && srv.activeTask == nil {
+		srv.taskPickMode = true
+	}
 
 	ctx := context.Background()
 	if err := srv.recover(ctx); err != nil {
@@ -359,6 +377,351 @@ func (s *server) broadcast(msg any) {
 	}
 }
 
+func (s *server) initTodoist() {
+	if !s.cfg.Todoist.Enabled {
+		return
+	}
+	token := strings.TrimSpace(s.cfg.Todoist.APIToken)
+	if token == "" && s.cfg.Todoist.TokenEnv != "" {
+		token = strings.TrimSpace(os.Getenv(s.cfg.Todoist.TokenEnv))
+	}
+	if token == "" {
+		s.taskSyncError = "todoist enabled but no token (set token_env / TODOIST_API_TOKEN)"
+		s.log.Warn("todoist disabled: missing token")
+		return
+	}
+	s.todo = todoist.New(token)
+}
+
+func (s *server) todoistEnabled() bool {
+	return s.cfg.Todoist.Enabled && s.todo != nil
+}
+
+func protocolTaskFromStore(t store.ActiveTask) *protocol.Task {
+	if strings.TrimSpace(t.TaskID) == "" {
+		return nil
+	}
+	return &protocol.Task{ID: t.TaskID, Content: t.Content, ProjectName: t.ProjectName, SectionName: t.SectionName, Due: t.Due, Priority: t.Priority}
+}
+
+func storeTaskFromProtocol(t *protocol.Task) store.ActiveTask {
+	if t == nil {
+		return store.ActiveTask{}
+	}
+	return store.ActiveTask{TaskID: t.ID, Content: t.Content, ProjectName: t.ProjectName, SectionName: t.SectionName, Due: t.Due, Priority: t.Priority, UpdatedAt: time.Now().Unix()}
+}
+
+func (s *server) loadActiveTask(ctx context.Context) {
+	t, ok, err := s.st.GetActiveTask(ctx)
+	if err != nil {
+		s.log.Warn("load active task", "err", err)
+		return
+	}
+	if ok {
+		s.activeTask = protocolTaskFromStore(t)
+	}
+}
+
+func protocolTaskFromTodoist(t todoist.Task) protocol.Task {
+	return protocol.Task{ID: t.ID, Content: t.Content, ProjectName: t.ProjectName, SectionName: t.SectionName, Due: t.DueLabel(), Priority: t.Priority, ParentID: t.ParentID}
+}
+
+func navCandidatesFromTargets(targets []todoist.NavTarget) []protocol.Task {
+	out := make([]protocol.Task, 0, len(targets))
+	for _, nt := range targets {
+		t := protocolTaskFromTodoist(nt.Target)
+		t.Breadcrumb = nt.Breadcrumb
+		t.ProgressHint = nt.ProgressHint
+		out = append(out, t)
+	}
+	return out
+}
+
+func (s *server) fetchTasksRemote(ctx context.Context) ([]todoist.Task, error) {
+	if !s.todoistEnabled() {
+		return nil, fmt.Errorf("todoist not enabled/configured")
+	}
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	return s.todo.ListActiveTasks(ctx, s.cfg.Todoist.Filter, s.cfg.Todoist.ProjectID)
+}
+
+// applyFetchedTasks updates task state. Caller must hold s.mu.
+func (s *server) applyFetchedTasks(tasks []todoist.Task, syncErr error) {
+	if syncErr != nil {
+		s.taskSyncError = syncErr.Error()
+		s.log.Warn("todoist sync failed", "err", syncErr)
+		return
+	}
+	s.taskSyncError = ""
+	cands := make([]protocol.Task, 0, len(tasks))
+	for _, t := range tasks {
+		cands = append(cands, protocolTaskFromTodoist(t))
+	}
+	s.taskAll = cands
+	s.taskNav = todoist.BuildNavTargets(tasks)
+	s.taskCandidates = navCandidatesFromTargets(s.taskNav)
+
+	// If active task was completed/removed elsewhere, clear it.
+	if s.activeTask != nil {
+		found := false
+		for _, t := range s.taskAll {
+			if t.ID == s.activeTask.ID {
+				copy := t
+				s.activeTask = &copy
+				_ = s.st.SetActiveTask(context.Background(), storeTaskFromProtocol(s.activeTask))
+				found = true
+				break
+			}
+		}
+		if !found {
+			s.log.Info("active todoist task no longer active; clearing", "task_id", s.activeTask.ID)
+			s.activeTask = nil
+			_ = s.st.ClearActiveTask(context.Background())
+		}
+	}
+
+	if len(s.taskCandidates) == 0 {
+		s.taskPickIndex = 0
+	} else if s.taskPickIndex >= len(s.taskCandidates) {
+		s.taskPickIndex = len(s.taskCandidates) - 1
+	}
+	if s.taskPickIndex < 0 {
+		s.taskPickIndex = 0
+	}
+	// On startup / no active task, enter pick mode.
+	if s.activeTask == nil && len(s.taskCandidates) > 0 {
+		s.taskPickMode = true
+	}
+}
+
+// syncTasks fetches remote tasks and applies them. Caller must NOT hold s.mu.
+func (s *server) syncTasks(ctx context.Context) {
+	tasks, err := s.fetchTasksRemote(ctx)
+	s.mu.Lock()
+	s.applyFetchedTasks(tasks, err)
+	s.mu.Unlock()
+}
+
+func (s *server) topLevelIDForTask(taskID string) string {
+	byID := map[string]protocol.Task{}
+	for _, t := range s.taskAll {
+		byID[t.ID] = t
+	}
+	cur, ok := byID[taskID]
+	if !ok {
+		return taskID
+	}
+	seen := map[string]bool{}
+	for cur.ParentID != "" {
+		if seen[cur.ID] {
+			break
+		}
+		seen[cur.ID] = true
+		p, ok := byID[cur.ParentID]
+		if !ok {
+			break
+		}
+		cur = p
+	}
+	return cur.ID
+}
+
+func (s *server) groupIDForTask(taskID string) string {
+	byID := map[string]protocol.Task{}
+	for _, t := range s.taskAll {
+		byID[t.ID] = t
+	}
+	topID := s.topLevelIDForTask(taskID)
+	top, ok := byID[topID]
+	if !ok {
+		return topID
+	}
+	// flat section group?
+	for _, nt := range s.taskNav {
+		if strings.HasSuffix(nt.GroupID, "|__flat__") {
+			if nt.Target.ProjectName == top.ProjectName && nt.Target.SectionName == top.SectionName {
+				return nt.GroupID
+			}
+		}
+	}
+	// tree/no-section: group id is top-level id
+	return topID
+}
+
+func (s *server) pickIndexForGroup(groupID string) int {
+	for i, nt := range s.taskNav {
+		if nt.GroupID == groupID {
+			return i
+		}
+	}
+	// fallback: match top-level
+	for i, nt := range s.taskNav {
+		if nt.TopLevelID == groupID {
+			return i
+		}
+	}
+	return -1
+}
+
+func (s *server) positionPickForCurrentTask() {
+	if s.activeTask == nil {
+		return
+	}
+	gid := s.groupIDForTask(s.activeTask.ID)
+	if idx := s.pickIndexForGroup(gid); idx >= 0 {
+		s.taskPickIndex = idx
+		return
+	}
+	top := s.topLevelIDForTask(s.activeTask.ID)
+	for i, nt := range s.taskNav {
+		if nt.TopLevelID == top {
+			s.taskPickIndex = i
+			return
+		}
+	}
+}
+
+func (s *server) jumpPickProject(delta int) {
+	if len(s.taskNav) == 0 || len(s.taskCandidates) == 0 {
+		s.taskPickIndex = 0
+		return
+	}
+	if s.taskPickIndex < 0 || s.taskPickIndex >= len(s.taskNav) {
+		s.taskPickIndex = 0
+	}
+	curProj := s.taskNav[s.taskPickIndex].Target.ProjectID
+	// find project boundaries
+	type projRange struct {
+		proj        string
+		first, last int
+	}
+	var ranges []projRange
+	for i, nt := range s.taskNav {
+		p := nt.Target.ProjectID
+		if len(ranges) == 0 || ranges[len(ranges)-1].proj != p {
+			ranges = append(ranges, projRange{proj: p, first: i, last: i})
+		} else {
+			ranges[len(ranges)-1].last = i
+		}
+	}
+	curIdx := 0
+	for i, r := range ranges {
+		if r.proj == curProj {
+			curIdx = i
+			break
+		}
+	}
+	next := (curIdx + delta) % len(ranges)
+	if next < 0 {
+		next += len(ranges)
+	}
+	s.taskPickIndex = ranges[next].first
+}
+
+func (s *server) setActiveTask(ctx context.Context, taskID string) error {
+	taskID = strings.TrimSpace(taskID)
+	if taskID == "" {
+		return fmt.Errorf("task_id required")
+	}
+	for _, t := range s.taskCandidates {
+		if t.ID == taskID {
+			copy := t
+			s.activeTask = &copy
+			s.taskPickMode = false
+			s.taskSyncError = ""
+			if err := s.st.SetActiveTask(ctx, storeTaskFromProtocol(s.activeTask)); err != nil {
+				return err
+			}
+			_ = s.st.InsertEvent(ctx, s.clk.Now(), "task_selected", map[string]any{"task_id": t.ID, "content": t.Content})
+			return nil
+		}
+	}
+	// Not in cache; try refreshing once.
+	if s.todoistEnabled() {
+		s.syncTasks(ctx)
+		for _, t := range s.taskCandidates {
+			if t.ID == taskID {
+				copy := t
+				s.activeTask = &copy
+				s.taskPickMode = false
+				if err := s.st.SetActiveTask(ctx, storeTaskFromProtocol(s.activeTask)); err != nil {
+					return err
+				}
+				_ = s.st.InsertEvent(ctx, s.clk.Now(), "task_selected", map[string]any{"task_id": t.ID, "content": t.Content})
+				return nil
+			}
+		}
+	}
+	return fmt.Errorf("task not found: %s", taskID)
+}
+
+func (s *server) completeActiveTask(ctx context.Context) error {
+	if !s.todoistEnabled() {
+		return fmt.Errorf("todoist not enabled/configured")
+	}
+	if s.activeTask == nil {
+		return fmt.Errorf("no active task")
+	}
+	id := s.activeTask.ID
+	content := s.activeTask.Content
+	callCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
+	defer cancel()
+	if err := s.todo.CloseTask(callCtx, id); err != nil {
+		s.taskSyncError = err.Error()
+		return err
+	}
+	_ = s.st.InsertEvent(ctx, s.clk.Now(), "task_completed", map[string]any{"task_id": id, "content": content})
+	s.activeTask = nil
+	_ = s.st.ClearActiveTask(ctx)
+	// Refresh and move to next pick.
+	s.syncTasks(ctx)
+	if len(s.taskCandidates) > 0 {
+		s.taskPickMode = true
+	} else {
+		s.taskPickMode = false
+	}
+	return nil
+}
+
+func (s *server) enterPickMode(_ context.Context) {
+	s.taskPickMode = true
+	s.positionPickForCurrentTask()
+}
+
+func (s *server) taskStateForOverlay() (active *protocol.Task, pickMode bool, candidates []protocol.Task, pickIndex, pickTotal int, syncErr string, enabled bool) {
+	enabled = s.cfg.Todoist.Enabled
+	syncErr = s.taskSyncError
+	if s.activeTask != nil {
+		copy := *s.activeTask
+		active = &copy
+	}
+	pickMode = s.taskPickMode
+	pickTotal = len(s.taskCandidates)
+	if pickTotal == 0 {
+		s.taskPickIndex = 0
+	} else {
+		if s.taskPickIndex < 0 {
+			s.taskPickIndex = 0
+		}
+		if s.taskPickIndex >= pickTotal {
+			s.taskPickIndex = pickTotal - 1
+		}
+		pickIndex = s.taskPickIndex
+		// Sequential preview: send a small window around current index.
+		start := s.taskPickIndex
+		max := 1
+		if pickMode {
+			max = 5 // show current + next few for context
+		}
+		if start+max > pickTotal {
+			max = pickTotal - start
+		}
+		candidates = append([]protocol.Task(nil), s.taskCandidates[start:start+max]...)
+	}
+	return
+}
+
 func (s *server) overlayStateMsg(now time.Time) protocol.State {
 	st := s.eng.State()
 	msg := protocol.NewState()
@@ -380,6 +743,15 @@ func (s *server) overlayStateMsg(now time.Time) protocol.State {
 	msg.BreaksLeft = st.BreaksLeft
 	msg.BreakMinutes = s.cfg.BreakMinutes
 	msg.Advice = s.currentAdvice
+
+	active, pickMode, candidates, pickIndex, pickTotal, syncErr, enabled := s.taskStateForOverlay()
+	msg.ActiveTask = active
+	msg.TaskPickMode = pickMode
+	msg.TaskCandidates = candidates
+	msg.TaskPickIndex = pickIndex
+	msg.TaskPickTotal = pickTotal
+	msg.TaskSyncError = syncErr
+	msg.TodoistEnabled = enabled
 	return msg
 }
 
@@ -420,6 +792,10 @@ func (s *server) applyEffects(ctx context.Context, effs []engine.Effect) {
 		case engine.EffectShowOverlay:
 			s.currentAdvice = pickAdvice()
 			now := s.clk.Now()
+			// If todoist enabled and no active task, force pick mode.
+			if s.cfg.Todoist.Enabled && s.activeTask == nil {
+				s.taskPickMode = true
+			}
 			msg := s.overlayStateMsg(now)
 			msg.InstanceID = e.InstanceID
 			s.broadcast(msg)
@@ -513,6 +889,124 @@ func (s *server) handleConn(c net.Conn) {
 			}
 			s.mu.Lock()
 			now := s.clk.Now()
+			switch a.Action {
+			case "select_task":
+				taskID := a.TaskID
+				if strings.TrimSpace(taskID) == "" && len(s.taskCandidates) > 0 && s.taskPickIndex >= 0 && s.taskPickIndex < len(s.taskCandidates) {
+					taskID = s.taskCandidates[s.taskPickIndex].ID
+				}
+				if err := s.setActiveTask(context.Background(), taskID); err != nil {
+					s.taskSyncError = err.Error()
+					s.log.Warn("select task", "err", err)
+				} else {
+					s.taskSyncError = ""
+				}
+				// Keep overlay shown but refresh state with selected task.
+				if s.eng.State().OverlayActive {
+					s.broadcast(s.overlayStateMsg(now))
+				}
+				s.mu.Unlock()
+				continue
+			case "switch_task":
+				s.enterPickMode(context.Background())
+				if s.eng.State().OverlayActive {
+					s.broadcast(s.overlayStateMsg(now))
+				}
+				s.mu.Unlock()
+				continue
+			case "pick_next":
+				if len(s.taskCandidates) > 0 {
+					s.taskPickIndex = (s.taskPickIndex + 1) % len(s.taskCandidates)
+				}
+				s.taskPickMode = true
+				if s.eng.State().OverlayActive {
+					s.broadcast(s.overlayStateMsg(now))
+				}
+				s.mu.Unlock()
+				continue
+			case "pick_prev":
+				if len(s.taskCandidates) > 0 {
+					s.taskPickIndex--
+					if s.taskPickIndex < 0 {
+						s.taskPickIndex = len(s.taskCandidates) - 1
+					}
+				}
+				s.taskPickMode = true
+				if s.eng.State().OverlayActive {
+					s.broadcast(s.overlayStateMsg(now))
+				}
+				s.mu.Unlock()
+				continue
+			case "pick_next_project":
+				s.jumpPickProject(1)
+				s.taskPickMode = true
+				if s.eng.State().OverlayActive {
+					s.broadcast(s.overlayStateMsg(now))
+				}
+				s.mu.Unlock()
+				continue
+			case "pick_prev_project":
+				s.jumpPickProject(-1)
+				s.taskPickMode = true
+				if s.eng.State().OverlayActive {
+					s.broadcast(s.overlayStateMsg(now))
+				}
+				s.mu.Unlock()
+				continue
+			case "complete_task":
+				if !s.todoistEnabled() || s.activeTask == nil {
+					s.taskSyncError = "no active task"
+					if s.eng.State().OverlayActive {
+						s.broadcast(s.overlayStateMsg(now))
+					}
+					s.mu.Unlock()
+					continue
+				}
+				taskID := s.activeTask.ID
+				content := s.activeTask.Content
+				groupID := s.groupIDForTask(taskID)
+				oldIndex := s.taskPickIndex
+				s.mu.Unlock()
+
+				callCtx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+				closeErr := s.todo.CloseTask(callCtx, taskID)
+				cancel()
+				var tasks []todoist.Task
+				var syncErr error
+				if closeErr == nil {
+					tasks, syncErr = s.fetchTasksRemote(context.Background())
+				}
+
+				s.mu.Lock()
+				now = s.clk.Now()
+				if closeErr != nil {
+					s.log.Warn("complete task", "err", closeErr)
+					s.taskSyncError = closeErr.Error()
+				} else {
+					_ = s.st.InsertEvent(context.Background(), now, "task_completed", map[string]any{"task_id": taskID, "content": content})
+					s.activeTask = nil
+					_ = s.st.ClearActiveTask(context.Background())
+					s.applyFetchedTasks(tasks, syncErr)
+					if idx := s.pickIndexForGroup(groupID); idx >= 0 {
+						s.taskPickIndex = idx
+					} else {
+						if oldIndex >= len(s.taskCandidates) {
+							oldIndex = len(s.taskCandidates) - 1
+						}
+						if oldIndex < 0 {
+							oldIndex = 0
+						}
+						s.taskPickIndex = oldIndex
+					}
+					s.taskPickMode = true
+					s.taskSyncError = ""
+				}
+				if s.eng.State().OverlayActive {
+					s.broadcast(s.overlayStateMsg(now))
+				}
+				s.mu.Unlock()
+				continue
+			}
 			effs := s.eng.HandleAnswer(now, a.InstanceID, engine.Action(a.Action), a.BreakMinutes, engine.SourceOverlay)
 			s.applyEffects(context.Background(), effs)
 			s.mu.Unlock()
@@ -539,6 +1033,77 @@ func (s *server) handleCtl(c net.Conn, line []byte) {
 		s.writeJSON(c, protocol.ErrorResponse{V: 1, Type: "error", Error: err.Error()})
 		return
 	}
+
+	switch req.Command {
+	case "task_sync", "task_list":
+		// HTTP without holding mu.
+		tasks, err := s.fetchTasksRemote(context.Background())
+		s.mu.Lock()
+		now := s.clk.Now()
+		s.applyFetchedTasks(tasks, err)
+		active, _, _, _, _, syncErr, _ := s.taskStateForOverlay()
+		full := append([]protocol.Task(nil), s.taskAll...)
+		_ = now
+		s.mu.Unlock()
+		s.writeJSON(c, protocol.TaskListResponse{V: 1, Type: "task_list", ActiveTask: active, Tasks: full, SyncError: syncErr})
+		return
+	case "task_done":
+		s.mu.Lock()
+		if !s.todoistEnabled() {
+			s.mu.Unlock()
+			s.writeJSON(c, protocol.ErrorResponse{V: 1, Type: "error", Error: "todoist not enabled/configured"})
+			return
+		}
+		if s.activeTask == nil {
+			s.mu.Unlock()
+			s.writeJSON(c, protocol.ErrorResponse{V: 1, Type: "error", Error: "no active task"})
+			return
+		}
+		taskID := s.activeTask.ID
+		content := s.activeTask.Content
+		groupID := s.groupIDForTask(taskID)
+		oldIndex := s.taskPickIndex
+		s.mu.Unlock()
+
+		callCtx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+		closeErr := s.todo.CloseTask(callCtx, taskID)
+		cancel()
+		if closeErr != nil {
+			s.mu.Lock()
+			s.taskSyncError = closeErr.Error()
+			s.mu.Unlock()
+			s.writeJSON(c, protocol.ErrorResponse{V: 1, Type: "error", Error: closeErr.Error()})
+			return
+		}
+		tasks, syncErr := s.fetchTasksRemote(context.Background())
+
+		s.mu.Lock()
+		now := s.clk.Now()
+		_ = s.st.InsertEvent(context.Background(), now, "task_completed", map[string]any{"task_id": taskID, "content": content})
+		s.activeTask = nil
+		_ = s.st.ClearActiveTask(context.Background())
+		s.applyFetchedTasks(tasks, syncErr)
+		// Position cursor: next in same group if exists, else next group.
+		if idx := s.pickIndexForGroup(groupID); idx >= 0 {
+			s.taskPickIndex = idx
+		} else {
+			if oldIndex >= len(s.taskCandidates) {
+				oldIndex = len(s.taskCandidates) - 1
+			}
+			if oldIndex < 0 {
+				oldIndex = 0
+			}
+			s.taskPickIndex = oldIndex
+		}
+		s.taskPickMode = true
+		if s.eng.State().OverlayActive {
+			s.broadcast(s.overlayStateMsg(now))
+		}
+		s.mu.Unlock()
+		s.writeJSON(c, protocol.OkResponse{V: 1, Type: "ok"})
+		return
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := s.clk.Now()
@@ -564,6 +1129,41 @@ func (s *server) handleCtl(c net.Conn, line []byte) {
 		s.writeJSON(c, protocol.OkResponse{V: 1, Type: "ok"})
 	case "stop":
 		effs := s.eng.HandleAnswer(now, "", engine.ActionStopped, 0, engine.SourceCLI)
+		s.applyEffects(context.Background(), effs)
+		s.writeJSON(c, protocol.OkResponse{V: 1, Type: "ok"})
+	case "task_current":
+		active, _, _, _, _, _, _ := s.taskStateForOverlay()
+		s.writeJSON(c, protocol.TaskCurrentResponse{V: 1, Type: "task_current", ActiveTask: active})
+	case "task_select":
+		if err := s.setActiveTask(context.Background(), req.TaskID); err != nil {
+			s.writeJSON(c, protocol.ErrorResponse{V: 1, Type: "error", Error: err.Error()})
+			return
+		}
+		if s.eng.State().OverlayActive {
+			s.broadcast(s.overlayStateMsg(now))
+		}
+		s.writeJSON(c, protocol.OkResponse{V: 1, Type: "ok"})
+	case "task_next_project":
+		s.jumpPickProject(1)
+		s.taskPickMode = true
+		if s.eng.State().OverlayActive {
+			s.broadcast(s.overlayStateMsg(now))
+		}
+		s.writeJSON(c, protocol.OkResponse{V: 1, Type: "ok"})
+	case "task_prev_project":
+		s.jumpPickProject(-1)
+		s.taskPickMode = true
+		if s.eng.State().OverlayActive {
+			s.broadcast(s.overlayStateMsg(now))
+		}
+		s.writeJSON(c, protocol.OkResponse{V: 1, Type: "ok"})
+	case "preview", "show":
+		if s.eng.State().OverlayActive {
+			s.broadcast(s.overlayStateMsg(now))
+			s.writeJSON(c, protocol.OkResponse{V: 1, Type: "ok"})
+			return
+		}
+		effs := s.eng.ForceShowOverlay(now)
 		s.applyEffects(context.Background(), effs)
 		s.writeJSON(c, protocol.OkResponse{V: 1, Type: "ok"})
 	default:

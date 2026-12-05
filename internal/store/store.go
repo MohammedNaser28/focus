@@ -43,6 +43,16 @@ type Day struct {
 	NextOverlayTS int64
 }
 
+type ActiveTask struct {
+	TaskID      string
+	Content     string
+	ProjectName string
+	SectionName string
+	Due         string
+	Priority    int
+	UpdatedAt   int64
+}
+
 func Open(path string) (*Store, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return nil, fmt.Errorf("mkdir db dir: %w", err)
@@ -94,6 +104,16 @@ func (s *Store) migrate() error {
 			last_seen_ts INTEGER NOT NULL DEFAULT 0,
 			break_end_ts INTEGER NOT NULL DEFAULT 0,
 			next_overlay_ts INTEGER NOT NULL DEFAULT 0
+		)`,
+		`CREATE TABLE IF NOT EXISTS active_task (
+			id INTEGER PRIMARY KEY CHECK (id = 1),
+			task_id TEXT NOT NULL DEFAULT '',
+			content TEXT NOT NULL DEFAULT '',
+			project_name TEXT NOT NULL DEFAULT '',
+			section_name TEXT NOT NULL DEFAULT '',
+			due TEXT NOT NULL DEFAULT '',
+			priority INTEGER NOT NULL DEFAULT 0,
+			updated_at INTEGER NOT NULL DEFAULT 0
 		)`,
 	}
 	for _, st := range stmts {
@@ -318,4 +338,41 @@ func (s *Store) CloseDanglingSessions(ctx context.Context, now time.Time, lastEv
 		}
 	}
 	return nil
+}
+
+func (s *Store) GetActiveTask(ctx context.Context) (ActiveTask, bool, error) {
+	var t ActiveTask
+	err := s.db.QueryRowContext(ctx, `SELECT task_id, content, project_name, section_name, due, priority, updated_at FROM active_task WHERE id=1`).
+		Scan(&t.TaskID, &t.Content, &t.ProjectName, &t.SectionName, &t.Due, &t.Priority, &t.UpdatedAt)
+	if err == sql.ErrNoRows {
+		return ActiveTask{}, false, nil
+	}
+	if err != nil {
+		return ActiveTask{}, false, err
+	}
+	if strings.TrimSpace(t.TaskID) == "" {
+		return ActiveTask{}, false, nil
+	}
+	return t, true, nil
+}
+
+func (s *Store) SetActiveTask(ctx context.Context, t ActiveTask) error {
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO active_task(id, task_id, content, project_name, section_name, due, priority, updated_at)
+		VALUES(1,?,?,?,?,?,?,?)
+		ON CONFLICT(id) DO UPDATE SET
+			task_id=excluded.task_id,
+			content=excluded.content,
+			project_name=excluded.project_name,
+			section_name=excluded.section_name,
+			due=excluded.due,
+			priority=excluded.priority,
+			updated_at=excluded.updated_at
+	`, t.TaskID, t.Content, t.ProjectName, t.SectionName, t.Due, t.Priority, t.UpdatedAt)
+	return err
+}
+
+func (s *Store) ClearActiveTask(ctx context.Context) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM active_task WHERE id=1`)
+	return err
 }

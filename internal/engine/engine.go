@@ -242,6 +242,13 @@ func (e *Engine) showOverlay(now time.Time) []Effect {
 	}
 }
 
+func (e *Engine) ForceShowOverlay(now time.Time) []Effect {
+	if e.st.OverlayActive {
+		return nil
+	}
+	return e.showOverlay(now)
+}
+
 func (e *Engine) dismissOverlay(now time.Time) []Effect {
 	if !e.st.OverlayActive {
 		return nil

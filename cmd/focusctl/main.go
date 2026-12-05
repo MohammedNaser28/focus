@@ -26,6 +26,10 @@ func main() {
 		runSimple("start")
 	case "stop":
 		runSimple("stop")
+	case "preview", "show":
+		runSimple("preview")
+	case "task":
+		runTask(os.Args[2:])
 	case "-h", "--help", "help":
 		usage()
 	default:
@@ -36,7 +40,7 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: focusctl status [-json] | start | stop")
+	fmt.Fprintln(os.Stderr, "usage: focusctl status [-json] | start | stop | preview | task <list|current|select|done|sync>")
 }
 
 func defaultSock() string {
@@ -70,7 +74,7 @@ func sendCtl(req protocol.CtlRequest) (map[string]any, error) {
 			continue
 		}
 		t, _ := m["type"].(string)
-		if t == "status" || t == "ok" || t == "error" {
+		if t == "status" || t == "ok" || t == "error" || t == "task_list" || t == "task_current" {
 			return m, nil
 		}
 	}
@@ -133,6 +137,12 @@ func runStatus(args []string) {
 		return
 	}
 	printHumanStatus(resp)
+	if at, err := sendCtl(protocol.CtlRequest{V: 1, Type: "ctl", Command: "task_current"}); err == nil {
+		if t, _ := at["type"].(string); t == "task_current" {
+			fmt.Print("task:    ")
+			printActiveTask(at["active_task"])
+		}
+	}
 }
 
 func num(m map[string]any, k string) int64 {
@@ -155,6 +165,181 @@ func num(m map[string]any, k string) int64 {
 func str(m map[string]any, k string) string {
 	v, _ := m[k].(string)
 	return v
+}
+
+func runTask(args []string) {
+	if len(args) == 0 {
+		fmt.Fprintln(os.Stderr, "usage: focusctl task <list|current|select|done|sync> [id]")
+		os.Exit(2)
+	}
+	sub := args[0]
+	switch sub {
+	case "list", "ls":
+		resp, err := sendCtl(protocol.CtlRequest{V: 1, Type: "ctl", Command: "task_list"})
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		if isErr(resp) {
+			os.Exit(1)
+		}
+		printTaskList(resp)
+	case "current":
+		resp, err := sendCtl(protocol.CtlRequest{V: 1, Type: "ctl", Command: "task_current"})
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		if isErr(resp) {
+			os.Exit(1)
+		}
+		printActiveTask(resp["active_task"])
+	case "select", "switch":
+		if len(args) < 2 {
+			fmt.Fprintln(os.Stderr, "usage: focusctl task select <task_id>")
+			os.Exit(2)
+		}
+		resp, err := sendCtl(protocol.CtlRequest{V: 1, Type: "ctl", Command: "task_select", TaskID: args[1]})
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		if isErr(resp) {
+			os.Exit(1)
+		}
+	case "done", "complete":
+		resp, err := sendCtl(protocol.CtlRequest{V: 1, Type: "ctl", Command: "task_done"})
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		if isErr(resp) {
+			os.Exit(1)
+		}
+	case "sync":
+		resp, err := sendCtl(protocol.CtlRequest{V: 1, Type: "ctl", Command: "task_sync"})
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		if isErr(resp) {
+			os.Exit(1)
+		}
+		printTaskList(resp)
+	case "next-project":
+		resp, err := sendCtl(protocol.CtlRequest{V: 1, Type: "ctl", Command: "task_next_project"})
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		if isErr(resp) {
+			os.Exit(1)
+		}
+	case "prev-project":
+		resp, err := sendCtl(protocol.CtlRequest{V: 1, Type: "ctl", Command: "task_prev_project"})
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		if isErr(resp) {
+			os.Exit(1)
+		}
+	default:
+		fmt.Fprintf(os.Stderr, "unknown task command: %s\n", sub)
+		os.Exit(2)
+	}
+}
+
+func isErr(resp map[string]any) bool {
+	if t, _ := resp["type"].(string); t == "error" {
+		fmt.Fprintln(os.Stderr, resp["error"])
+		return true
+	}
+	return false
+}
+
+func printActiveTask(v any) {
+	m, ok := v.(map[string]any)
+	if !ok || m == nil {
+		fmt.Println("no active task")
+		return
+	}
+	id := str(m, "id")
+	content := str(m, "content")
+	project := str(m, "project_name")
+	section := str(m, "section_name")
+	due := str(m, "due")
+	label := project
+	if section != "" && project != "" {
+		label = project + " / " + section
+	}
+	if label != "" {
+		fmt.Printf("%s\t[%s] %s (%s)\n", id, label, content, due)
+	} else {
+		fmt.Printf("%s\t%s (%s)\n", id, content, due)
+	}
+}
+
+func printTaskList(resp map[string]any) {
+	if errStr := str(resp, "sync_error"); errStr != "" {
+		fmt.Fprintf(os.Stderr, "sync error: %s\n", errStr)
+	}
+	activeID := ""
+	if am, ok := resp["active_task"].(map[string]any); ok && am != nil {
+		activeID = str(am, "id")
+		fmt.Print("active: ")
+		printActiveTask(resp["active_task"])
+	} else {
+		fmt.Println("active: (none)")
+	}
+	fmt.Println("---")
+	tasks, _ := resp["tasks"].([]any)
+	if len(tasks) == 0 {
+		fmt.Println("(no tasks)")
+		return
+	}
+	for i, it := range tasks {
+		m, ok := it.(map[string]any)
+		if !ok {
+			continue
+		}
+		id := str(m, "id")
+		content := str(m, "content")
+		project := str(m, "project_name")
+		section := str(m, "section_name")
+		breadcrumb := str(m, "breadcrumb")
+		due := str(m, "due")
+		prio := num(m, "priority")
+		marker := " "
+		if id != "" && id == activeID {
+			marker = "*"
+		}
+		p := ""
+		if prio > 0 {
+			p = fmt.Sprintf("p%d", 5-int(prio))
+		}
+		label := breadcrumb
+		if label == "" {
+			label = project
+			if section != "" && project != "" {
+				label = project + " / " + section
+			}
+			if label != "" {
+				label = label + " / " + content
+			} else {
+				label = content
+			}
+		}
+		fmt.Printf("%2d. %s %s", i+1, marker, label)
+		if due != "" {
+			fmt.Printf("  (%s)", due)
+		}
+		if p != "" {
+			fmt.Printf("  %s", p)
+		}
+		fmt.Println()
+		fmt.Printf("     id: %s\n", id)
+	}
 }
 
 func printHumanStatus(m map[string]any) {

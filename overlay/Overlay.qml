@@ -78,10 +78,11 @@ PanelWindow {
         sock.flush();
     }
 
-    function sendAnswer(action, breakMinutes) {
+    function sendAnswer(action, breakMinutes, taskId) {
         if (!shown) return;
         var msg = { type: "answer", action: action };
         if (breakMinutes !== undefined && breakMinutes > 0) msg.break_minutes = breakMinutes;
+        if (taskId !== undefined && taskId !== "") msg.task_id = taskId;
         send(msg);
     }
 
@@ -306,6 +307,121 @@ PanelWindow {
                         LayoutMirroring.enabled: true
                         textFormat: Text.PlainText
                     }
+
+                    Rectangle {
+                        Layout.alignment: Qt.AlignHCenter
+                        Layout.preferredWidth: Math.min(parent ? parent.width : 900, Math.round(920 * k))
+                        Layout.preferredHeight: taskCol.implicitHeight + Math.round(28 * k)
+                        radius: Math.round(Theme.radius * k)
+                        color: "transparent"
+                        border.color: Theme.sageDim
+                        border.width: 1
+                        visible: win.currentState && (win.currentState.active_task || win.currentState.task_pick_mode)
+
+                        ColumnLayout {
+                            id: taskCol
+                            anchors.fill: parent
+                            anchors.margins: Math.round(16 * k)
+                            spacing: Math.round(8 * k)
+
+                            Text {
+                                text: win.currentState && win.currentState.task_pick_mode ? "PICK A TASK" : "ACTIVE TASK"
+                                color: Theme.dim
+                                font.pixelSize: Math.round(12 * k)
+                                font.family: Theme.monoFont
+                            }
+
+                            Text {
+                                visible: !!(win.currentState && win.currentState.active_task && !win.currentState.task_pick_mode)
+                                text: {
+                                    var t = win.currentState && win.currentState.active_task ? win.currentState.active_task : null;
+                                    if (!t) return "";
+                                    var parts = [];
+                                    if (t.project_name) parts.push(t.project_name);
+                                    if (t.section_name) parts.push(t.section_name);
+                                    var prefix = parts.length > 0 ? ("[" + parts.join(" / ") + "] ") : "";
+                                    return prefix + (t.content || "");
+                                }
+                                color: Theme.text
+                                font.pixelSize: Math.round(24 * k)
+                                font.family: Theme.monoFont
+                                wrapMode: Text.WordWrap
+                                Layout.fillWidth: true
+                            }
+
+                            Text {
+                                visible: !!(win.currentState && win.currentState.active_task && !win.currentState.task_pick_mode && win.currentState.active_task.due)
+                                text: {
+                                    var t = win.currentState && win.currentState.active_task ? win.currentState.active_task : null;
+                                    return t && t.due ? ("due: " + t.due) : "";
+                                }
+                                color: Theme.accent
+                                font.pixelSize: Math.round(14 * k)
+                                font.family: Theme.monoFont
+                            }
+
+                            Text {
+                                visible: !!(win.currentState && win.currentState.task_sync_error && win.currentState.task_sync_error.length > 0)
+                                text: win.currentState ? ("sync: " + (win.currentState.task_sync_error || "")) : ""
+                                color: Theme.danger
+                                font.pixelSize: Math.round(13 * k)
+                                font.family: Theme.monoFont
+                                wrapMode: Text.WordWrap
+                                Layout.fillWidth: true
+                            }
+
+                            ColumnLayout {
+                                Layout.fillWidth: true
+                                spacing: Math.round(8 * k)
+                                visible: !!(win.currentState && win.currentState.task_pick_mode)
+
+                                Text {
+                                    visible: !!(win.currentState && win.currentState.task_candidates && win.currentState.task_candidates.length > 0)
+                                    text: {
+                                        var t = (win.currentState && win.currentState.task_candidates && win.currentState.task_candidates.length > 0) ? win.currentState.task_candidates[0] : null;
+                                        if (!t) return "";
+                                        if (t.breadcrumb && t.breadcrumb.length > 0) return t.breadcrumb;
+                                        var parts = [];
+                                        if (t.project_name) parts.push(t.project_name);
+                                        if (t.section_name) parts.push(t.section_name);
+                                        var prefix = parts.length > 0 ? ("[" + parts.join(" / ") + "] ") : "";
+                                        return prefix + (t.content || "");
+                                    }
+                                    color: Theme.text
+                                    font.pixelSize: Math.round(20 * k)
+                                    font.family: Theme.monoFont
+                                    wrapMode: Text.WordWrap
+                                    Layout.fillWidth: true
+                                }
+
+                                Text {
+                                    visible: !!(win.currentState && win.currentState.task_candidates && win.currentState.task_candidates.length > 0)
+                                    text: {
+                                        var t = (win.currentState && win.currentState.task_candidates && win.currentState.task_candidates.length > 0) ? win.currentState.task_candidates[0] : null;
+                                        if (!t) return "";
+                                        var bits = [];
+                                        if (t.progress_hint) bits.push(t.progress_hint);
+                                        if (t.due) bits.push("due: " + t.due);
+                                        var total = win.currentState.task_pick_total || 0;
+                                        var idx = (win.currentState.task_pick_index || 0) + 1;
+                                        if (total > 0) bits.push("group " + idx + " / " + total);
+                                        return bits.join("   ");
+                                    }
+                                    color: Theme.accent
+                                    font.pixelSize: Math.round(14 * k)
+                                    font.family: Theme.monoFont
+                                }
+
+                                Text {
+                                    visible: !(win.currentState && win.currentState.task_candidates && win.currentState.task_candidates.length > 0)
+                                    text: "No tasks found. Run: focusctl task sync"
+                                    color: Theme.dim
+                                    font.pixelSize: Math.round(14 * k)
+                                    font.family: Theme.monoFont
+                                }
+                            }
+                        }
+                    }
                 }
 
                 Item { Layout.fillHeight: true; Layout.fillWidth: true }
@@ -317,13 +433,28 @@ PanelWindow {
                     RowLayout {
                         Layout.alignment: Qt.AlignHCenter
                         spacing: Math.round(12 * k)
-                        visible: win.mode !== "working"
+                        visible: win.mode !== "working" && !(win.currentState && win.currentState.task_pick_mode)
 
                         ActionButton {
                             label: "Start now"
                             accent: true
                             k: win.k
+                            visible: !(win.currentState && win.currentState.todoist_enabled && !win.currentState.active_task)
                             onClicked: win.sendAnswer("start")
+                        }
+
+                        ActionButton {
+                            label: "Complete task"
+                            visible: win.currentState && win.currentState.active_task && !win.currentState.task_pick_mode
+                            k: win.k
+                            onClicked: win.sendAnswer("complete_task")
+                        }
+
+                        ActionButton {
+                            label: "Switch task"
+                            visible: win.currentState && win.currentState.todoist_enabled
+                            k: win.k
+                            onClicked: win.sendAnswer("switch_task")
                         }
 
                         ActionButton {
@@ -344,13 +475,27 @@ PanelWindow {
                     RowLayout {
                         Layout.alignment: Qt.AlignHCenter
                         spacing: Math.round(12 * k)
-                        visible: win.mode === "working"
+                        visible: win.mode === "working" && !(win.currentState && win.currentState.task_pick_mode)
 
                         ActionButton {
                             label: "Still working"
                             accent: true
                             k: win.k
                             onClicked: win.sendAnswer("still_working")
+                        }
+
+                        ActionButton {
+                            label: "Complete task"
+                            visible: win.currentState && win.currentState.active_task && !win.currentState.task_pick_mode
+                            k: win.k
+                            onClicked: win.sendAnswer("complete_task")
+                        }
+
+                        ActionButton {
+                            label: "Switch task"
+                            visible: win.currentState && win.currentState.todoist_enabled
+                            k: win.k
+                            onClicked: win.sendAnswer("switch_task")
                         }
 
                         ActionButton {
@@ -364,6 +509,55 @@ PanelWindow {
                             visible: win.currentState ? win.currentState.breaks_left > 0 : false
                             k: win.k
                             onClicked: win.breakMenuOpen = !win.breakMenuOpen
+                        }
+                    }
+
+                    RowLayout {
+                        Layout.alignment: Qt.AlignHCenter
+                        spacing: Math.round(12 * k)
+                        visible: !!(win.currentState && win.currentState.task_pick_mode)
+
+                        ActionButton {
+                            label: "Prev"
+                            k: win.k
+                            onClicked: win.sendAnswer("pick_prev")
+                        }
+
+                        ActionButton {
+                            label: "Select task"
+                            accent: true
+                            k: win.k
+                            visible: !!(win.currentState && win.currentState.task_candidates && win.currentState.task_candidates.length > 0)
+                            onClicked: {
+                                var t = (win.currentState && win.currentState.task_candidates && win.currentState.task_candidates.length > 0) ? win.currentState.task_candidates[0] : null;
+                                if (t) win.sendAnswer("select_task", 0, t.id);
+                            }
+                        }
+
+                        ActionButton {
+                            label: "Next"
+                            k: win.k
+                            onClicked: win.sendAnswer("pick_next")
+                        }
+                    }
+
+                    RowLayout {
+                        Layout.alignment: Qt.AlignHCenter
+                        spacing: Math.round(12 * k)
+                        visible: !!(win.currentState && win.currentState.task_pick_mode)
+
+                        ActionButton {
+                            label: "Prev project"
+                            small: true
+                            k: win.k
+                            onClicked: win.sendAnswer("pick_prev_project")
+                        }
+
+                        ActionButton {
+                            label: "Next project"
+                            small: true
+                            k: win.k
+                            onClicked: win.sendAnswer("pick_next_project")
                         }
                     }
 

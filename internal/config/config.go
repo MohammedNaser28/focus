@@ -21,6 +21,7 @@ type Config struct {
 	Overlay  OverlayConfig  `toml:"overlay"`
 	Ringtone RingtoneConfig `toml:"ringtone"`
 	Logind   LogindConfig   `toml:"logind"`
+	Todoist  TodoistConfig  `toml:"todoist"`
 }
 
 type OverlayConfig struct {
@@ -36,6 +37,15 @@ type RingtoneConfig struct {
 
 type LogindConfig struct {
 	Enabled bool `toml:"enabled"`
+}
+
+type TodoistConfig struct {
+	Enabled    bool   `toml:"enabled"`
+	TokenEnv   string `toml:"token_env"`  // env var name holding the API token
+	Filter     string `toml:"filter"`     // Todoist filter, e.g. "today | overdue"
+	ProjectID  string `toml:"project_id"` // optional: restrict to a project
+	APIToken   string `toml:"api_token"`  // NOT recommended; prefer token_env
+	SyncOnShow bool   `toml:"sync_on_show"`
 }
 
 func Default() Config {
@@ -55,7 +65,8 @@ func Default() Config {
 			Command: "pw-play --volume=0.7 assets/ringtone.wav",
 			Enabled: true,
 		},
-		Logind: LogindConfig{Enabled: true},
+		Logind:  LogindConfig{Enabled: true},
+		Todoist: TodoistConfig{Enabled: false, TokenEnv: "TODOIST_API_TOKEN", Filter: "", SyncOnShow: false},
 	}
 }
 
@@ -135,6 +146,18 @@ command = "pw-play --volume=0.7 assets/ringtone.wav"
 
 [logind]
 enabled = true
+
+[todoist]
+enabled = false
+# Prefer env var for the token. For systemd: systemctl --user edit focusd.service
+# and set Environment=TODOIST_API_TOKEN=...
+token_env = "TODOIST_API_TOKEN"
+# Todoist filter controls which tasks are candidates.
+filter = "today | overdue"
+# Optional: restrict to a project id.
+# project_id = ""
+# Refresh task list when overlay is shown.
+sync_on_show = true
 `
 }
 
